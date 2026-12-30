@@ -29,9 +29,11 @@ const DEFAULT_TEST_ENV = {
   )
 };
 const COMPLETED_MIGRATIONS = [
+  '03_replace_removed_providers',
   '00_use_single_api_key_and_url',
   '01_remove_obsolete_config_keys_from_global_file',
-  '02_set_missing_default_values'
+  '02_set_missing_default_values',
+  '04_replace_default_openai_model'
 ];
 
 type ProcessOptions = {
@@ -67,6 +69,28 @@ export const runCli = async (
   options: ProcessOptions
 ): Promise<RenderResult> => {
   return runProcess(process.execPath, [getCliPath(), ...args], options);
+};
+
+// Runs the CLI in a pseudo-terminal, where prompts and spinners hide the cursor.
+export const runCliInTerminal = async (
+  options: ProcessOptions
+): Promise<RenderResult> => {
+  // cli-testing-library runs a shell. Keep paths out of the command string.
+  const cli = '"$TEST_NODE" "$TEST_CLI"';
+  const env = {
+    ...options.env,
+    TEST_NODE: process.execPath,
+    TEST_CLI: getCliPath()
+  };
+  // macOS script accepts a pipe as stdin, but Node passes a socket.
+  if (process.platform === 'darwin') {
+    return runProcess('cat | script', ['-q', '/dev/null', cli], {
+      ...options,
+      env
+    });
+  }
+  const args = ['-qec', `'stty cols 80 rows 24; exec ${cli}'`, '/dev/null'];
+  return runProcess('script', args, { ...options, env });
 };
 
 export const runGit = async (
@@ -200,10 +224,10 @@ export const prepareRepo = async (
     options.stage === true
       ? Object.keys(files)
       : Array.isArray(options.stage)
-      ? options.stage
-      : options.commitMessage
-      ? Object.keys(files)
-      : [];
+        ? options.stage
+        : options.commitMessage
+          ? Object.keys(files)
+          : [];
 
   if (stageFiles.length > 0) {
     await runGit(['add', ...stageFiles], gitDir);
@@ -258,8 +282,14 @@ export const seedModelCache = async (
     modelCachePath,
     JSON.stringify(
       {
-        timestamp: Date.now(),
-        models
+        version: 3,
+        // '' is the default base URL of a provider.
+        models: Object.fromEntries(
+          Object.entries(models).map(([provider, list]) => [
+            provider,
+            { '': { timestamp: Date.now(), models: list } }
+          ])
+        )
       },
       null,
       2
@@ -495,7 +525,17 @@ export const startMockOpenAiServer = async (
                   requestIndex: requestBodies.length - 1
                 });
 
-          if (responseDelayMs > 0) await wait(responseDelayMs);
+          if (responseDelayMs > 0) {
+            // An interrupted CLI closes the connection before the delay ends.
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, responseDelayMs);
+              res.once('close', () => {
+                clearTimeout(timer);
+                resolve();
+              });
+            });
+            if (res.destroyed) return;
+          }
 
           res.writeHead(payload.status ?? 200, {
             'Content-Type': 'application/json',
@@ -535,6 +575,65 @@ export const startMockOpenAiServer = async (
           }
           resolve();
         });
+      })
+  };
+};
+
+export const startMockAnthropicServer = async (response: {
+  content: unknown[];
+  stop_reason: string;
+}): Promise<{
+  apiKeys: string[];
+  requestBodies: Array<Record<string, unknown>>;
+  baseUrl: string;
+  cleanup: () => Promise<void>;
+}> => {
+  const apiKeys: string[] = [];
+  const requestBodies: Array<Record<string, unknown>> = [];
+  const server = http.createServer((req, res) => {
+    if (req.method !== 'POST' || req.url !== '/v1/messages') {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+
+    const apiKey = req.headers['x-api-key'];
+    if (typeof apiKey === 'string') apiKeys.push(apiKey);
+
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk) => {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    });
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      requestBodies.push(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'msg_test',
+          type: 'message',
+          role: 'assistant',
+          model: body.model,
+          stop_sequence: null,
+          usage: { input_tokens: 100, output_tokens: 20 },
+          ...response
+        })
+      );
+    });
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const { port } = server.address() as AddressInfo;
+
+  return {
+    apiKeys,
+    requestBodies,
+    baseUrl: `http://127.0.0.1:${port}`,
+    cleanup: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
       })
   };
 };

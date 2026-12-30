@@ -6,45 +6,48 @@ import { MODEL_LIST, OCO_AI_PROVIDER_ENUM } from '../commands/config';
 const MODEL_CACHE_PATH = pathJoin(homedir(), '.opencommit-models.json');
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
-interface ModelCache {
+// Earlier versions cannot tell when each list was fetched.
+const CACHE_VERSION = 3;
+
+interface CachedList {
   timestamp: number;
-  models: Record<string, string[]>;
+  models: string[];
 }
 
-function readCache(): ModelCache | null {
+/** Lists by provider and base URL. The empty string selects the default URL. */
+type CachedModels = Record<string, Record<string, CachedList>>;
+
+function readCache(): CachedModels {
   try {
-    if (!existsSync(MODEL_CACHE_PATH)) {
-      return null;
+    if (!existsSync(MODEL_CACHE_PATH)) return {};
+    const cache = JSON.parse(readFileSync(MODEL_CACHE_PATH, 'utf8'));
+    if (cache?.version !== CACHE_VERSION) return {};
+
+    const lists: CachedModels = cache.models;
+    const cutoff = Date.now() - CACHE_TTL_MS;
+    for (const [provider, urls] of Object.entries(lists)) {
+      for (const [url, list] of Object.entries(urls)) {
+        if (list.timestamp <= cutoff) delete urls[url];
+      }
+      if (!Object.keys(urls).length) delete lists[provider];
     }
-    const data = readFileSync(MODEL_CACHE_PATH, 'utf8');
-    return JSON.parse(data);
+    return lists;
   } catch {
-    return null;
+    return {};
   }
 }
 
-function writeCache(models: Record<string, string[]>): void {
+function writeCache(models: CachedModels): void {
   try {
-    const cache: ModelCache = {
-      timestamp: Date.now(),
-      models
-    };
+    const cache = { version: CACHE_VERSION, models };
     writeFileSync(MODEL_CACHE_PATH, JSON.stringify(cache, null, 2), 'utf8');
   } catch {
-    // Silently fail if we can't write cache
+    // A cache write failure must not prevent model selection.
   }
-}
-
-function isCacheValid(cache: ModelCache | null): boolean {
-  if (!cache) return false;
-  return Date.now() - cache.timestamp < CACHE_TTL_MS;
 }
 
 interface ModelListItem {
   id: string;
-  architecture?: {
-    output_modalities?: string[];
-  };
 }
 
 interface ModelListResponse {
@@ -86,22 +89,38 @@ async function fetchModelList({
   }
 }
 
-export async function fetchOpenAIModels(apiKey: string): Promise<string[]> {
+const OPENAI_API_URL = 'https://api.openai.com/v1';
+
+// The key goes to the same URL as in requests for a message.
+const resolveBaseUrl = (baseUrl: string | undefined, defaultUrl: string) =>
+  baseUrl?.replace(/\/+$/, '') || defaultUrl;
+
+const isOpenAIChatModel = (id: string) =>
+  id.startsWith('gpt-') ||
+  id.startsWith('o1') ||
+  id.startsWith('o3') ||
+  id.startsWith('o4');
+
+/**
+ * Lists the models of the OpenAI API, or of the OpenAI-compatible API at
+ * `baseUrl`. Only the OpenAI catalog is filtered to chat models, because
+ * other APIs use their own model IDs.
+ */
+export async function fetchOpenAIModels(
+  apiKey: string,
+  baseUrl?: string
+): Promise<string[]> {
+  const apiUrl = resolveBaseUrl(baseUrl, OPENAI_API_URL);
   return fetchModelList({
-    url: 'https://api.openai.com/v1/models',
+    url: `${apiUrl}/models`,
     headers: { Authorization: `Bearer ${apiKey}` },
     fallback: MODEL_LIST.openai,
-    mapModels: (data) =>
-      (data as Required<ModelListResponse>).data
-        .map((model) => model.id)
-        .filter(
-          (id) =>
-            id.startsWith('gpt-') ||
-            id.startsWith('o1') ||
-            id.startsWith('o3') ||
-            id.startsWith('o4')
-        )
-        .sort()
+    mapModels: (data) => {
+      const ids = (data as ModelListResponse).data?.map((model) => model.id);
+      return (
+        apiUrl === OPENAI_API_URL ? ids?.filter(isOpenAIChatModel) : ids
+      )?.sort();
+    }
   });
 }
 
@@ -127,9 +146,12 @@ export async function fetchLlamaCppModels(
   });
 }
 
-export async function fetchAnthropicModels(apiKey: string): Promise<string[]> {
+export async function fetchAnthropicModels(
+  apiKey: string,
+  baseUrl?: string
+): Promise<string[]> {
   return fetchModelList({
-    url: 'https://api.anthropic.com/v1/models',
+    url: `${resolveBaseUrl(baseUrl, 'https://api.anthropic.com')}/v1/models`,
     headers: {
       'x-api-key': apiKey,
       'anthropic-version': '2023-06-01'
@@ -143,9 +165,12 @@ export async function fetchAnthropicModels(apiKey: string): Promise<string[]> {
   });
 }
 
-export async function fetchMistralModels(apiKey: string): Promise<string[]> {
+export async function fetchMistralModels(
+  apiKey: string,
+  baseUrl?: string
+): Promise<string[]> {
   return fetchModelList({
-    url: 'https://api.mistral.ai/v1/models',
+    url: `${resolveBaseUrl(baseUrl, 'https://api.mistral.ai')}/v1/models`,
     headers: { Authorization: `Bearer ${apiKey}` },
     fallback: MODEL_LIST.mistral,
     mapModels: (data) =>
@@ -177,9 +202,12 @@ export async function fetchOpenRouterModels(apiKey: string): Promise<string[]> {
   });
 }
 
-export async function fetchDeepSeekModels(apiKey: string): Promise<string[]> {
+export async function fetchDeepSeekModels(
+  apiKey: string,
+  baseUrl?: string
+): Promise<string[]> {
   return fetchModelList({
-    url: 'https://api.deepseek.com/v1/models',
+    url: `${resolveBaseUrl(baseUrl, 'https://api.deepseek.com/v1')}/models`,
     headers: { Authorization: `Bearer ${apiKey}` },
     fallback: MODEL_LIST.deepseek,
     mapModels: (data) =>
@@ -187,22 +215,16 @@ export async function fetchDeepSeekModels(apiKey: string): Promise<string[]> {
   });
 }
 
-export async function fetchOrcaRouterModels(apiKey: string): Promise<string[]> {
+export async function fetchMiniMaxModels(
+  apiKey: string,
+  baseUrl?: string
+): Promise<string[]> {
   return fetchModelList({
-    url: 'https://api.orcarouter.ai/v1/models',
+    url: `${resolveBaseUrl(baseUrl, 'https://api.minimax.io/v1')}/models`,
     headers: { Authorization: `Bearer ${apiKey}` },
-    fallback: MODEL_LIST.orcarouter,
+    fallback: MODEL_LIST.minimax,
     mapModels: (data) =>
-      (data as ModelListResponse).data
-        // The catalog also contains image, audio, and video generators. Keep
-        // text-output models plus entries whose older metadata omits the
-        // modality field, while preserving provider-prefixed chat model IDs.
-        ?.filter((model) => {
-          const outputModalities = model.architecture?.output_modalities;
-          return !outputModalities || outputModalities.includes('text');
-        })
-        ?.map((model) => model.id)
-        .sort()
+      (data as ModelListResponse).data?.map((model) => model.id).sort()
   });
 }
 
@@ -212,19 +234,19 @@ export async function fetchModelsForProvider(
   baseUrl?: string,
   forceRefresh: boolean = false
 ): Promise<string[]> {
-  const cache = readCache();
-
-  // Return cached models if valid (unless force refresh)
-  if (!forceRefresh && isCacheValid(cache) && cache!.models[provider]) {
-    return cache!.models[provider];
+  const providerKey = provider.toLowerCase();
+  const cacheKey = baseUrl ?? '';
+  if (!forceRefresh) {
+    const cached = readCache()[providerKey]?.[cacheKey];
+    if (cached) return cached.models;
   }
 
   let models: string[] = [];
 
-  switch (provider.toLowerCase()) {
+  switch (providerKey) {
     case OCO_AI_PROVIDER_ENUM.OPENAI:
       if (apiKey) {
-        models = await fetchOpenAIModels(apiKey);
+        models = await fetchOpenAIModels(apiKey, baseUrl);
       } else {
         models = MODEL_LIST.openai;
       }
@@ -240,7 +262,7 @@ export async function fetchModelsForProvider(
 
     case OCO_AI_PROVIDER_ENUM.ANTHROPIC:
       if (apiKey) {
-        models = await fetchAnthropicModels(apiKey);
+        models = await fetchAnthropicModels(apiKey, baseUrl);
       } else {
         models = MODEL_LIST.anthropic;
       }
@@ -261,7 +283,7 @@ export async function fetchModelsForProvider(
 
     case OCO_AI_PROVIDER_ENUM.MISTRAL:
       if (apiKey) {
-        models = await fetchMistralModels(apiKey);
+        models = await fetchMistralModels(apiKey, baseUrl);
       } else {
         models = MODEL_LIST.mistral;
       }
@@ -269,14 +291,18 @@ export async function fetchModelsForProvider(
 
     case OCO_AI_PROVIDER_ENUM.DEEPSEEK:
       if (apiKey) {
-        models = await fetchDeepSeekModels(apiKey);
+        models = await fetchDeepSeekModels(apiKey, baseUrl);
       } else {
         models = MODEL_LIST.deepseek;
       }
       break;
 
-    case OCO_AI_PROVIDER_ENUM.AIMLAPI:
-      models = MODEL_LIST.aimlapi;
+    case OCO_AI_PROVIDER_ENUM.MINIMAX:
+      if (apiKey) {
+        models = await fetchMiniMaxModels(apiKey, baseUrl);
+      } else {
+        models = MODEL_LIST.minimax;
+      }
       break;
 
     case OCO_AI_PROVIDER_ENUM.OPENROUTER:
@@ -287,59 +313,28 @@ export async function fetchModelsForProvider(
       }
       break;
 
-    case OCO_AI_PROVIDER_ENUM.ORCAROUTER:
-      if (apiKey) {
-        models = await fetchOrcaRouterModels(apiKey);
-      } else {
-        models = MODEL_LIST.orcarouter;
-      }
-      break;
-
     default:
       models = MODEL_LIST.openai;
   }
 
-  // Update cache
-  const existingCache = cache?.models || {};
-  existingCache[provider] = models;
-  writeCache(existingCache);
+  const cache = readCache();
+  writeCache({
+    ...cache,
+    [providerKey]: {
+      ...cache[providerKey],
+      [cacheKey]: { timestamp: Date.now(), models }
+    }
+  });
 
   return models;
 }
 
-export function getModelsForProvider(provider: string): string[] {
-  const providerKey = provider.toLowerCase() as keyof typeof MODEL_LIST;
-  return MODEL_LIST[providerKey] || MODEL_LIST.openai;
-}
-
-export function clearModelCache(): void {
-  try {
-    if (existsSync(MODEL_CACHE_PATH)) {
-      writeFileSync(MODEL_CACHE_PATH, '{}', 'utf8');
-    }
-  } catch {
-    // Silently fail
-  }
-}
-
-export function getCacheInfo(): {
-  timestamp: number | null;
-  providers: string[];
-} {
+export function getCacheInfo(provider: string, baseUrl?: string) {
   const cache = readCache();
-  if (!cache) {
-    return { timestamp: null, providers: [] };
-  }
+  const list = cache[provider.toLowerCase()]?.[baseUrl ?? ''];
   return {
-    timestamp: cache.timestamp,
-    providers: Object.keys(cache.models || {})
+    timestamp: list?.timestamp ?? null,
+    providers: Object.keys(cache),
+    models: list?.models ?? []
   };
-}
-
-export function getCachedModels(provider: string): string[] | null {
-  const cache = readCache();
-  if (!cache || !cache.models[provider]) {
-    return null;
-  }
-  return cache.models[provider];
 }
